@@ -10,11 +10,13 @@ airwatch_gps_api.py - the Workspace ONE UEM (AirWatch) REST calls the add-on mak
 Read-only: nothing is changed in the console. HTTPS with certificate checks
 (the OS trust store, or the client's CA file), an optional HTTP proxy, a
 timeout on every call and retries with backoff on network errors, HTTP 429
-and 5xx.
+and 5xx, cut-off responses, and HTTP 200 answers whose body is not readable
+JSON (a console can end a page early).
 
 Standard library only.
 """
 import base64
+import http.client
 import json
 import os
 import socket
@@ -74,36 +76,69 @@ class Api:
     # ---- HTTP
 
     def _request(self, method, url, headers, body=None, what="request"):
-        """(status, parsed JSON or None). Retries network errors, 429 and 5xx."""
+        """
+        (status, parsed JSON or None). Retries network errors, cut-off responses, 429, 5xx,
+        and an HTTP 200 whose body is empty or not readable JSON. Only 204 means "nothing".
+        """
         delay = 5
-        for attempt in range(self.retries + 1):
+        tries = self.retries + 1
+        tries_text = f"{tries} {'try' if tries == 1 else 'tries'}"
+        for attempt in range(tries):
             req = urllib.request.Request(url, data=body, method=method, headers=dict(headers, **{
                 "User-Agent": USER_AGENT}))
             try:
                 self.calls += 1
                 with self.opener.open(req, timeout=self.timeout) as resp:
-                    status, data = resp.status, resp.read()
-                if status == 204 or not data:
+                    status, data, resp_headers = resp.status, resp.read(), resp.headers
+                if status == 204:
                     return status, None
+                if not data:
+                    # The console answers 204 when there is nothing, so an empty HTTP 200 is most
+                    # likely a page cut off before its first byte. Taking it as "nothing" would
+                    # drop devices or a window's samples while the run counts as good, so after
+                    # the last try the run fails and the next one asks for the same window.
+                    if attempt < self.retries:
+                        self._warn(f"{what}: HTTP {status} with an empty body, retrying in {delay} s")
+                        self.sleep(delay)
+                        delay *= 3
+                        continue
+                    raise ApiError(f"{what}: HTTP {status} with an empty body, {tries_text}", status)
                 try:
-                    return status, json.loads(data.decode("utf-8"))
-                except ValueError:
-                    raise ApiError(f"{what}: the response is not JSON (HTTP {status}): {data[:200]!r}", status)
+                    # strict=False: a raw control character inside a string (a tab in a device
+                    # name) is read as it is, instead of failing every run.
+                    return status, json.loads(data.decode("utf-8"), strict=False)
+                except ValueError as exc:                   # JSONDecodeError and UnicodeDecodeError
+                    problem = _json_problem(exc, data, resp_headers)
+                    if attempt < self.retries:
+                        self._warn(f"{what}: HTTP {status} but the response is not readable JSON ({problem}), "
+                                   f"retrying in {delay} s")
+                        self.sleep(delay)
+                        delay *= 3
+                        continue
+                    raise ApiError(f"{what}: HTTP {status} but the response is not readable JSON, "
+                                   f"{tries_text} ({problem})", status)
             except urllib.error.HTTPError as exc:
-                text = exc.read()[:500].decode("utf-8", "replace") if exc.fp else ""
+                try:
+                    text = exc.read()[:500].decode("utf-8", "replace") if exc.fp else ""
+                except (OSError, http.client.HTTPException):       # an error page that is cut off
+                    text = ""
                 if exc.code in (429, 500, 502, 503, 504) and attempt < self.retries:
                     wait = _retry_after(exc) or delay
                     self._warn(f"{what}: HTTP {exc.code}, retrying in {wait} s")
                     self.sleep(wait)
                     delay *= 3
                     continue
-                raise ApiError(f"{what}: HTTP {exc.code} {exc.reason}: {_short(text)}", exc.code)
-            except (urllib.error.URLError, socket.timeout, ConnectionError, ssl.SSLError, OSError) as exc:
+                raise ApiError(f"{what}: HTTP {exc.code} {_short(str(exc.reason))[:100]}: {_short(text)}", exc.code)
+            except http.client.InvalidURL as exc:                    # configuration: retrying will not help
+                raise ApiError(f"{what}: {_short(str(exc))}")
+            except (urllib.error.URLError, socket.timeout, ConnectionError, ssl.SSLError, OSError,
+                    http.client.HTTPException) as exc:          # HTTPException: e.g. IncompleteRead
                 reason = getattr(exc, "reason", exc)
                 if isinstance(reason, ssl.SSLCertVerificationError):      # retrying will not help
                     raise ApiError(f"{what}: the server's certificate could not be verified "
                                    f"({reason.verify_message or reason}). If a proxy inspects TLS, set the "
                                    f"client's CA file to its CA certificate (PEM).")
+                reason = _network_reason(reason)
                 if attempt < self.retries:
                     self._warn(f"{what}: {reason}, retrying in {delay} s")
                     self.sleep(delay)
@@ -151,7 +186,10 @@ class Api:
         """Every device: ([device, ...], pages read, the device count the console reports)."""
         out, page, pages, total = [], 0, 1, 0
         while page < pages and page < MAX_PAGES:
-            batch, total, size = self.devices_page(page)
+            batch, page_total, size = self.devices_page(page)
+            # The largest count seen: a page that reports a lower count (or none) must not
+            # hide from the caller that the list is short.
+            total = max(total, page_total)
             out.extend(batch)
             pages = -(-total // size) if size else 0
             page += 1
@@ -190,3 +228,50 @@ def _retry_after(exc):
 
 def _short(text):
     return " ".join((text or "").split())[:300] or "(no details)"
+
+
+def _network_reason(reason):
+    """
+    Short text for a network or HTTP protocol error, without response content: a bad
+    status or header line can carry part of a page (device data).
+    """
+    if isinstance(reason, http.client.IncompleteRead):
+        more = f", {reason.expected:,} more expected" if isinstance(reason.expected, int) else ""
+        return f"response cut off (IncompleteRead: {len(reason.partial or b''):,} bytes received{more})"
+    if isinstance(reason, http.client.HTTPException) and not isinstance(reason, ConnectionError):
+        return f"invalid HTTP response ({type(reason).__name__})"       # BadStatusLine, LineTooLong, ...
+    return _short(str(reason))
+
+
+def _json_problem(exc, data, headers):
+    """
+    Where and why a response body is not readable JSON, without its content (device
+    records hold user names and e-mail addresses): the parser's message and position,
+    the size received, and the size the server announced. A cut-off page shows as an
+    error at or near the end of what was received.
+    """
+    size = len(data)
+    if isinstance(exc, UnicodeDecodeError):
+        where = f"bytes that are not UTF-8 at byte {exc.start:,} of {size:,}"
+    elif isinstance(exc, json.JSONDecodeError):
+        doc, pos = exc.doc, exc.pos
+        msg = exc.msg[:-3] if exc.msg.endswith(" at") else exc.msg     # "Unterminated string starting at"
+        char = f", character {doc[pos]!r}" if pos < len(doc) and not doc[pos].isalnum() else ""
+        where = f"{msg} at character {pos:,} of {len(doc):,}{char}"
+    else:
+        where = str(exc)[:200]
+    sent = []
+    try:
+        length = headers.get("Content-Length") if headers is not None else None
+        chunked = "chunked" in (headers.get("Transfer-Encoding") or "").lower() if headers is not None else False
+        ctype = (headers.get("Content-Type") or "").split(";")[0].strip()[:60] if headers is not None else ""
+    except AttributeError:
+        length, chunked, ctype = None, False, ""
+    if ctype and ctype.lower() != "application/json":
+        sent.append(f"Content-Type {ctype}")                # e.g. text/html: a proxy or login page
+    if length:
+        sent.append(f"Content-Length {length}")
+    if chunked:
+        sent.append("chunked")
+    received = f"{size:,} bytes received" + (f" ({', '.join(sent)})" if sent else "")
+    return f"{where}; {received}"

@@ -1,6 +1,6 @@
 # Omnissa Workspace ONE UEM (AirWatch) Device Location (GPS) Add-on
 
-Version 1.0.2. App ID (folder name): `TA-airwatch-uem`.
+Version 1.0.3. App ID (folder name): `TA-airwatch-uem`.
 
 Collects **device GPS locations** from Workspace ONE UEM (AirWatch) over its REST API.
 Each sample gets the device's serial number, friendly name, user name and e-mail
@@ -138,8 +138,8 @@ With *Write CEF* on, each run writes one file,
 * A failed run (console unreachable, token refused, empty device list, disk full) is
   logged and changes nothing; the next run starts from the last good one. The
   checkpoint is saved only after the CEF file is written and the events are handed to
-  Splunk. Network errors, HTTP 429 and 5xx
-  are retried three times (5, 15, 45 s).
+  Splunk. Network errors, cut-off responses, HTTP 429 and 5xx, and HTTP 200 answers
+  whose body is empty or not readable JSON are retried three times (5, 15, 45 s).
 * Only one run per input at a time: a run that starts while the previous one is still
   going is skipped.
 * Read-only towards the console: token, device search and GPS search. Nothing is
@@ -186,6 +186,13 @@ It prints the run summary. `--help` lists every option.
 
 * Status *Waiting for the first run* for more than a few minutes: see the Status
   dashboard's panel "Splunk messages about the inputs".
+* *HTTP 200 but the response is not readable JSON ... retrying*, *HTTP 200 with an empty
+  body ... retrying* or *response cut off (IncompleteRead: N bytes received, M more
+  expected) ... retrying*: the console sent a broken page, usually one that ends early.
+  A warning only, when a retry succeeds. If all four tries fail, the run fails and the
+  next run asks for the same window; the message says where the JSON broke and how many
+  bytes arrived, without the page's content. *Content-Type text/html* in it means the
+  answer was a web page, not the API: check the API server and any proxy.
 * *OAuth token: HTTP 400 ... invalid_client*: wrong client ID or secret, the client is
   disabled, or the token URL is for another region. Edit the OAuth client.
 * *HTTP 401 / 403* on the device list or GPS search: the OAuth client's role cannot read
@@ -202,6 +209,20 @@ It prints the run summary. `--help` lists every option.
 * *CEF folder over N MB*: the syslog agent is not reading or deleting the CEF files.
 
 ## Release notes
+
+**1.0.3**
+* A page the console answers with HTTP 200 but a body that is empty or not readable
+  JSON (cut off, bytes that are not UTF-8), or that ends before its announced length, is
+  retried like an HTTP 5xx (5, 15, 45 s) instead of failing the run at once. Seen on a
+  console that ended a device-list page early a few times a day.
+* A page that is still empty after the last try fails the run, and the next run asks
+  for the same window. 1.0.2 took an empty HTTP 200 as "nothing", which could drop
+  devices or a window's samples while the run counted as good.
+* A raw control character inside a value (such as a tab in a device name) is read as it
+  is instead of failing the run.
+* Error messages no longer contain the data page's content: where the JSON broke, how many
+  bytes arrived and the announced length, instead of the first 200 bytes of the page
+  (which held device data). An HTTP error page that is itself cut off is retried.
 
 **1.0.2**
 * Renamed to "Omnissa Workspace ONE UEM (AirWatch) Device Location (GPS) Add-on"

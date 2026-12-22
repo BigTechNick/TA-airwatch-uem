@@ -1,6 +1,6 @@
-# Splunkbase listing text — Nikhil Chawla Add-on for AirWatch (Workspace ONE UEM)
+# Splunkbase listing text — Omnissa Workspace ONE UEM (AirWatch) Device Location (GPS) Add-on
 
-Drafted 2026-10-22 for the 1.0.1 submission. App ID `TA-airwatch-uem`. Category: Security, Fraud & Compliance. License: Apache-2.0. Screenshots: `1-inputs.png`, `2-add-input.png` (sample data, no real console).
+Drafted 2026-10-22 for the 1.0.1 submission; release notes added for 1.0.2 and 1.0.3. App ID `TA-airwatch-uem`. Category: Security, Fraud & Compliance. License: Apache-2.0. Screenshots: `1-inputs.png`, `2-add-input.png` (sample data, no real console).
 
 ## Summary
 
@@ -40,7 +40,7 @@ How it runs
 - The console returns one sample per device per run: its latest since the window start. A shorter schedule gives more positions per device.
 - Window: from the end of the last good run minus an overlap (default 60 minutes). After a failed or skipped run, the next run still gets each device's latest position since the last good run; a late upload is collected when it is still the device's newest sample. Samples seen in the overlap are skipped by their ID.
 - Country names follow GeoNames and can change between releases; search on country_code to be safe.
-- A failed run (console unreachable, token refused, empty device list) changes nothing; the next run starts from the last good one. Network errors, HTTP 429 and 5xx are retried.
+- A failed run (console unreachable, token refused, empty device list) changes nothing; the next run starts from the last good one. Network errors, cut-off responses, HTTP 429 and 5xx, and HTTP 200 answers whose body is empty or not readable JSON are retried (5, 15, 45 s).
 - HTTPS with certificate checks against the server's trust store, or a CA file set on the OAuth client. Optional HTTP proxy per OAuth client.
 
 CEF output (optional)
@@ -86,6 +86,21 @@ Start with the collector log: $SPLUNK_HOME/var/log/splunk/airwatch_gps_<input>.l
 - "the device list had X of Y devices": devices moved between pages while being read. The list is read again once.
 - "CEF folder over N MB": the syslog agent is not reading or deleting the CEF files.
 - The Inputs page needs the admin_all_objects capability.
+```
+
+## Release notes (1.0.3)
+
+```
+- A page the console answers with HTTP 200 but a body that is empty or not readable JSON, or that ends before its announced length, is retried like an HTTP 5xx (5, 15, 45 s) instead of failing the run at once.
+- A page that is still empty after the last try fails the run, and the next run asks for the same window. 1.0.2 took an empty HTTP 200 as "nothing", which could drop devices or a window's samples while the run counted as good.
+- A raw control character inside a value (such as a tab in a device name) is read as it is instead of failing the run.
+- Error messages no longer contain the data page's content: they say where the JSON broke and how many bytes arrived.
+```
+
+## Release notes (1.0.2)
+
+```
+- Renamed to "Omnissa Workspace ONE UEM (AirWatch) Device Location (GPS) Add-on" (Splunkbase listing name). The app ID stays TA-airwatch-uem, so upgrades, inputs, OAuth clients and checkpoints are not affected.
 ```
 
 ## Release notes (1.0.1)
